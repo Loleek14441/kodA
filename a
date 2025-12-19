@@ -1,0 +1,278 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+
+#define MAX_PACKETS 20000
+#define SIM_TIME 10000
+
+#define MODE_COUNT 3
+
+typedef struct {
+    int sent;
+    int received;
+    int lost;
+} PacketCounters;
+
+typedef struct {
+    double delay[MAX_PACKETS];
+    double jitter[MAX_PACKETS];
+    int load[MAX_PACKETS];
+    int mode[MAX_PACKETS];
+    int count;
+} PacketStats;
+
+typedef struct {
+    double avg_delay;
+    double avg_jitter;
+    double loss_rate;
+    double throughput;
+    double qos;
+} Metrics;
+
+/* ------------------------------------------------------- */
+/* Utility functions                                       */
+/* ------------------------------------------------------- */
+
+static int rand_int(int max)
+{
+    if (max <= 0) return 0;
+    return rand() % max;
+}
+
+static double rand_double(double min, double max)
+{
+    double r = (double)rand() / RAND_MAX;
+    return min + r * (max - min);
+}
+
+static double abs_double(double x)
+{
+    return (x < 0.0) ? -x : x;
+}
+
+/* ------------------------------------------------------- */
+/* Delay model                                             */
+/* ------------------------------------------------------- */
+
+static double delay_model(int load, int mode, int t)
+{
+    double base = 0.0;
+
+    if (mode == 0) {
+        if (load < 30) base = 20;
+        else if (load < 60) base = 35;
+        else base = 60;
+    }
+    else if (mode == 1) {
+        if (load < 30) base = 18;
+        else if (load < 60) base = 40;
+        else base = 70;
+    }
+    else {
+        if (load < 30) base = 22;
+        else if (load < 60) base = 45;
+        else base = 80;
+    }
+
+    base += rand_double(0, load * 0.4);
+
+    if (load > 85 && (t % 5 == 0)) base += 10;
+    if (load > 95 && (t % 3 == 0)) base += 20;
+
+    return base;
+}
+
+/* ------------------------------------------------------- */
+/* Packet loss model                                       */
+/* ------------------------------------------------------- */
+
+static int is_packet_lost(int load, int t)
+{
+    int r = rand_int(1000);
+
+    if (r < 850) return 0;
+    if (load > 80 && r < 900) return 1;
+    if (load > 60 && (t % 2 == 0) && r < 950) return 1;
+    if (t % 11 == 0 && r < 980) return 1;
+
+    return 0;
+}
+
+/* ------------------------------------------------------- */
+/* QoS calculation                                         */
+/* ------------------------------------------------------- */
+
+static double calculate_qos(double loss, double delay, double jitter)
+{
+    double q = 5.0;
+
+    if (loss > 0.02) q -= 0.5;
+    if (loss > 0.05) q -= 1.0;
+    if (loss > 0.10) q -= 1.5;
+
+    if (delay > 50) q -= 0.5;
+    if (delay > 80) q -= 1.0;
+    if (delay > 120) q -= 1.0;
+
+    if (jitter > 10) q -= 0.3;
+    if (jitter > 25) q -= 0.7;
+    if (jitter > 40) q -= 1.0;
+
+    if (q < 1.0) q = 1.0;
+    if (q > 5.0) q = 5.0;
+
+    return q;
+}
+
+/* ------------------------------------------------------- */
+/* Simulation                                              */
+/* ------------------------------------------------------- */
+
+static void simulate_network(PacketCounters *cnt, PacketStats *stats)
+{
+    int t;
+    double prev_delay = 0.0;
+
+    stats->count = 0;
+
+    for (t = 0; t < SIM_TIME; t++) {
+        int load = rand_int(100);
+        int mode = rand_int(MODE_COUNT);
+
+        cnt->sent++;
+
+        if (is_packet_lost(load, t)) {
+            cnt->lost++;
+            continue;
+        }
+
+        double delay = delay_model(load, mode, t);
+        double jitter = 0.0;
+
+        if (stats->count > 0) {
+            jitter = abs_double(delay - prev_delay);
+        }
+
+        prev_delay = delay;
+
+        if (stats->count < MAX_PACKETS) {
+            stats->delay[stats->count] = delay;
+            stats->jitter[stats->count] = jitter;
+            stats->load[stats->count] = load;
+            stats->mode[stats->count] = mode;
+            stats->count++;
+        }
+
+        cnt->received++;
+    }
+}
+
+/* ------------------------------------------------------- */
+/* Metrics calculation                                     */
+/* ------------------------------------------------------- */
+
+static double average_double(const double *x, int n)
+{
+    double sum = 0.0;
+    int i;
+
+    if (n <= 0) return 0.0;
+
+    for (i = 0; i < n; i++) {
+        sum += x[i];
+    }
+
+    return sum / n;
+}
+
+static Metrics compute_metrics(const PacketCounters *cnt,
+                               const PacketStats *stats)
+{
+    Metrics m;
+
+    m.avg_delay = average_double(stats->delay, stats->count);
+    m.avg_jitter = average_double(stats->jitter, stats->count);
+
+    if (cnt->sent > 0)
+        m.loss_rate = (double)cnt->lost / cnt->sent;
+    else
+        m.loss_rate = 0.0;
+
+    m.throughput = (double)cnt->received / SIM_TIME;
+
+    m.qos = calculate_qos(m.loss_rate, m.avg_delay, m.avg_jitter);
+
+    return m;
+}
+
+/* ------------------------------------------------------- */
+/* Reporting                                               */
+/* ------------------------------------------------------- */
+
+static void print_summary(const PacketCounters *cnt,
+                          const Metrics *m)
+{
+    printf("Packets sent      : %d\n", cnt->sent);
+    printf("Packets received  : %d\n", cnt->received);
+    printf("Packets lost      : %d\n", cnt->lost);
+    printf("Loss rate         : %.5f\n", m->loss_rate);
+    printf("Average delay     : %.2f ms\n", m->avg_delay);
+    printf("Average jitter    : %.2f ms\n", m->avg_jitter);
+    printf("Throughput        : %.6f pkt/ms\n", m->throughput);
+    printf("QoS score         : %.2f / 5.0\n", m->qos);
+}
+
+/* ------------------------------------------------------- */
+/* Additional analysis (histograms)                        */
+/* ------------------------------------------------------- */
+
+static void print_histogram(const double *x, int n,
+                            double step, int bins,
+                            const char *label)
+{
+    int hist[20];
+    int i, b;
+
+    if (bins > 20) bins = 20;
+
+    for (i = 0; i < bins; i++) hist[i] = 0;
+
+    for (i = 0; i < n; i++) {
+        b = (int)(x[i] / step);
+        if (b < 0) b = 0;
+        if (b >= bins) b = bins - 1;
+        hist[b]++;
+    }
+
+    printf("%s histogram:\n", label);
+    for (i = 0; i < bins; i++) {
+        printf("  [%3.0f - %3.0f] : %d\n",
+               i * step,
+               (i + 1) * step,
+               hist[i]);
+    }
+}
+
+/* ------------------------------------------------------- */
+/* Main                                                    */
+/* ------------------------------------------------------- */
+
+int main(void)
+{
+    PacketCounters counters = {0, 0, 0};
+    PacketStats stats;
+    Metrics metrics;
+
+    srand((unsigned)time(NULL));
+
+    simulate_network(&counters, &stats);
+
+    metrics = compute_metrics(&counters, &stats);
+
+    print_summary(&counters, &metrics);
+
+    print_histogram(stats.delay, stats.count, 25.0, 10, "Delay");
+    print_histogram(stats.jitter, stats.count, 10.0, 10, "Jitter");
+
+    return 0;
+}
